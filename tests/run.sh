@@ -19,16 +19,27 @@ build() {
     (cd "$run_dir" && "$slangc" "$repo/tests/$1/main.sl" -o "$run_dir/$1" > "$run_dir/$1.log" 2>&1) ||
         { cat "$run_dir/$1.log"; return 1; }
 }
-for t in wire codec protocol fake; do
-    actual=$(build "$t" && cd "$run_dir" && KAFKA_TESTDATA="$repo/tests/$t" "./$t" 2>&1) || true
-    expected=$(cat "$repo/tests/$t/expected.txt")
-    if [ "$actual" != "$expected" ]; then
-        printf '%s\n' "kafka tests ($t): output mismatch" >&2
-        printf '%s\n' "$actual" > "$run_dir/actual.txt"
-        diff "$repo/tests/$t/expected.txt" "$run_dir/actual.txt" | head -20 >&2 || true
+# Compares $actual, test $1's output, with its expected.txt. A test that
+# did not finish says so and shows all it printed: a diff of a crash is
+# only the missing lines.
+check() {
+    expected=$(cat "$repo/tests/$1/expected.txt")
+    if [ "$rc" -ne 0 ]; then
+        printf '%s\n' "kafka tests ($1): did not build, or exited with status $rc; its output:" "$actual" >&2
         exit 1
     fi
-    printf '%s\n' "PASS $t ($(printf '%s\n' "$expected" | wc -l | tr -d ' ') lines)"
+    if [ "$actual" != "$expected" ]; then
+        printf '%s\n' "kafka tests ($1): output mismatch" >&2
+        printf '%s\n' "$actual" > "$run_dir/actual.txt"
+        diff "$repo/tests/$1/expected.txt" "$run_dir/actual.txt" >&2 || true
+        exit 1
+    fi
+    printf '%s\n' "PASS $1 ($(printf '%s\n' "$expected" | wc -l | tr -d ' ') lines)"
+}
+for t in wire codec protocol fake; do
+    rc=0
+    actual=$(build "$t" && cd "$run_dir" && KAFKA_TESTDATA="$repo/tests/$t" "./$t" 2>&1) || rc=$?
+    check "$t"
 done
 
 # tests/cluster runs against in-process clusters (tests/kfake, franz-go's
@@ -50,14 +61,8 @@ done
 line=$(cat "$run_dir/addrs")
 field() { printf '%s\n' "$line" | tr ' ' '\n' | sed -n "s/^$1=//p"; }
 for t in cluster producer consumer txn; do
+    rc=0
     actual=$(build "$t" && cd "$run_dir" && KAFKA_PLAIN=$(field plain) KAFKA_SASL=$(field sasl) \
-        KAFKA_TLS=$(field tls) KAFKA_CA=$(field ca) KAFKA_CTL=$(field ctl) "./$t" 2>&1) || true
-    expected=$(cat "$repo/tests/$t/expected.txt")
-    if [ "$actual" != "$expected" ]; then
-        printf '%s\n' "kafka tests ($t): output mismatch" >&2
-        printf '%s\n' "$actual" > "$run_dir/actual.txt"
-        diff "$repo/tests/$t/expected.txt" "$run_dir/actual.txt" | head -20 >&2 || true
-        exit 1
-    fi
-    printf '%s\n' "PASS $t ($(printf '%s\n' "$expected" | wc -l | tr -d ' ') lines)"
+        KAFKA_TLS=$(field tls) KAFKA_CA=$(field ca) KAFKA_CTL=$(field ctl) "./$t" 2>&1) || rc=$?
+    check "$t"
 done
