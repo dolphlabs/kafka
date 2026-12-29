@@ -67,10 +67,21 @@ fn txn_partition_added(p: Producer, topic: str, partition: int) -> bool {
     return has(p.txn.added, topic + "/" + itoa(partition));
 }
 
+// Why the producer cannot go on, or "". The sender and its produce tasks
+// set it while the caller reads it. Not called under p.lock.
+fn txn_failure(p: Producer) -> str {
+    mutex_lock(p.lock);
+    let why = p.txn.fatal;
+    mutex_unlock(p.lock);
+    return why;
+}
+
 fn txn_fatal(p: Producer, why: str) {
+    mutex_lock(p.lock);
     if p.txn.fatal == "" {
         p.txn.fatal = why;
     }
+    mutex_unlock(p.lock);
     // the sender fails what is queued
     nudge(p);
 }
@@ -79,9 +90,11 @@ fn txn_abortable(p: Producer, why: str, fenced: bool) {
     if fenced {
         txn_fatal(p, why);
     }
+    mutex_lock(p.lock);
     if p.txn.abortable == "" {
         p.txn.abortable = why;
     }
+    mutex_unlock(p.lock);
 }
 
 // ---- the transactional API ------------------------------------------------------------
@@ -106,8 +119,9 @@ fn txn_check(p: Producer) -> result[bool, str] {
     if p.opts.transactional_id == "" {
         return err("kafka: this producer has no transactional_id");
     }
-    if p.txn.fatal != "" {
-        return err(p.txn.fatal);
+    let why = txn_failure(p);
+    if why != "" {
+        return err(why);
     }
     return ok(true);
 }
@@ -245,7 +259,7 @@ pub fn send_offsets_to_transaction(p: Producer, c: Consumer, deadline: until) ->
         let member = "";
         if len(c.subscribed) > 0 {
             generation = c.generation;
-            member = c.member_id;
+            member = member_id(c);
         }
         enc_txn_offset_commit(body, p.opts.transactional_id, c.opts.group, p.pid, p.epoch, generation, member,
                               instance_opt(c), cs);
@@ -317,9 +331,10 @@ fn end_transaction(p: Producer, commit: bool, deadline: until) -> result[bool, s
         return err("kafka: no transaction is open");
     }
     add_txn_partitions(p);
-    if p.txn.fatal != "" {
-        fail_queued(p, p.txn.fatal);
-        return err(p.txn.fatal);
+    let why = txn_failure(p);
+    if why != "" {
+        fail_queued(p, why);
+        return err(why);
     }
     p.txn.committing = true;
     let fr = flush(p, deadline);
@@ -329,12 +344,16 @@ fn end_transaction(p: Producer, commit: bool, deadline: until) -> result[bool, s
             txn_abortable(p, e, false);
             return err("kafka: the transaction cannot commit (abort it): " + strip_prefix(e));
         }
-        if p.txn.abortable != "" {
-            return err("kafka: the transaction cannot commit (abort it): " + strip_prefix(p.txn.abortable));
+        mutex_lock(p.lock);
+        let stop = p.txn.abortable;
+        mutex_unlock(p.lock);
+        if stop != "" {
+            return err("kafka: the transaction cannot commit (abort it): " + strip_prefix(stop));
         }
     }
-    if p.txn.fatal != "" {
-        return err(p.txn.fatal);
+    why = txn_failure(p);
+    if why != "" {
+        return err(why);
     }
     if len(p.txn.added) == 0 && !p.txn.offsets_added {
         // nothing reached the coordinator: nothing to end

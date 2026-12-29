@@ -221,8 +221,9 @@ pub fn send(p: Producer, rec: Record) -> result[Pending, str] {
     if p.closing || p.closed {
         return err("kafka: the producer is closed");
     }
-    if p.txn.fatal != "" {
-        return err(p.txn.fatal);
+    let fatal = txn_failure(p);
+    if fatal != "" {
+        return err(fatal);
     }
     if p.opts.transactional_id != "" && !p.txn.in_txn {
         return err("kafka: a transactional producer sends inside begin_transaction and commit/abort");
@@ -485,8 +486,9 @@ fn drain(p: Producer) -> int {
     if p.opts.transactional_id != "" && p.txn.in_txn {
         add_txn_partitions(p);
     }
-    if p.txn.fatal != "" {
-        fail_queued(p, p.txn.fatal);
+    let fatal = txn_failure(p);
+    if fatal != "" {
+        fail_queued(p, fatal);
         return -1;
     }
     let now = now_ns();
@@ -693,7 +695,7 @@ fn handle_produce(p: Producer, sent: [PBatch], res: ProduceResp) {
                   code == ERR_INVALID_PRODUCER_EPOCH {
             if p.opts.transactional_id != "" {
                 txn_fatal(p, kerr("produce to " + key, code, x.error_message));
-                finish_batch(p, b, -1, -1, p.txn.fatal);
+                finish_batch(p, b, -1, -1, txn_failure(p));
             } else if code == ERR_INVALID_PRODUCER_EPOCH && b.wire_epoch != p.epoch {
                 // sent with an epoch since replaced: send again with the new one
                 b.base_seq = -1;
