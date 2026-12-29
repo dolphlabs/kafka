@@ -215,20 +215,43 @@ pub fn assignment(c: Consumer) -> [TopicPartition] {
 
 // ---- polling ------------------------------------------------------------------------
 
+// Has the next poll report e. Fetch tasks, one per broker, call this at
+// the same time as each other and as poll.
+fn report(c: Consumer, e: str) {
+    mutex_lock(c.lock);
+    c.pending_err = e;
+    mutex_unlock(c.lock);
+}
+
+// The consumer cannot go on: every poll from now on says why.
+fn give_up(c: Consumer, why: str) {
+    mutex_lock(c.lock);
+    c.fatal = why;
+    mutex_unlock(c.lock);
+}
+
+// Why poll must stop, or "". A reported error is given once.
+fn take_err(c: Consumer) -> str {
+    mutex_lock(c.lock);
+    defer mutex_unlock(c.lock);
+    if c.fatal != "" {
+        return c.fatal;
+    }
+    if c.closing || c.closed {
+        return "kafka: the consumer is closed";
+    }
+    let e = c.pending_err;
+    c.pending_err = "";
+    return e;
+}
+
 // Up to max_poll_records fetched records, waiting until deadline for the
 // first; [] when none came. Records of one partition come in offset order.
 pub fn poll(c: Consumer, deadline: until) -> result[[Message], str] {
     while true {
-        if c.fatal != "" {
-            return err(c.fatal);
-        }
-        if c.closing || c.closed {
-            return err("kafka: the consumer is closed");
-        }
-        if c.pending_err != "" {
-            let e = c.pending_err;
-            c.pending_err = "";
-            return err(e);
+        let why = take_err(c);
+        if why != "" {
+            return err(why);
         }
         let out = take(c);
         if len(out) > 0 {
@@ -459,7 +482,7 @@ fn fetch_one(c: Consumer, plan: FetchPlan) {
             if let res = dr {
                 got = handle_fetch(c, plan, res);
             } else let e = err_of(dr) {
-                c.pending_err = e;
+                report(c, e);
             }
         } else let e = err_of(rr) {
             metadata_stale(c.cl);
@@ -484,7 +507,7 @@ fn fetch_one(c: Consumer, plan: FetchPlan) {
 // Queues what a fetch returned; true when any record was queued.
 fn handle_fetch(c: Consumer, plan: FetchPlan, res: FetchResp) -> bool {
     if res.error_code != 0 {
-        c.pending_err = kerr("fetch from broker " + to_str(plan.node), res.error_code, "");
+        report(c, kerr("fetch from broker " + to_str(plan.node), res.error_code, ""));
         return false;
     }
     let by: map[str]FetchedPart = {};
@@ -518,13 +541,13 @@ fn handle_fetch(c: Consumer, plan: FetchPlan, res: FetchResp) -> bool {
             if is_retriable(code) {
                 metadata_stale(c.cl);
             } else {
-                c.pending_err = kerr("fetch " + key, code, "");
+                report(c, kerr("fetch " + key, code, ""));
             }
             continue;
         }
         let dr = decode_part(c, ps, fp, res.frame, plan.offsets[i]);
         guard let d = dr else let e = err_of(dr) {
-            c.pending_err = "kafka: fetch " + key + ": " + strip_prefix(e);
+            report(c, "kafka: fetch " + key + ": " + strip_prefix(e));
             continue;
         }
         mutex_lock(c.lock);
@@ -647,7 +670,7 @@ fn resolve_positions(c: Consumer) {
         let cr = fetch_committed(c, ask, deadline);
         guard let found = cr else let e = err_of(cr) {
             if !strings.contains(e, "UNSTABLE_OFFSET_COMMIT") && !strings.contains(e, "timed out") {
-                c.pending_err = e;
+                report(c, e);
             }
             sleep_ms(c.cl.cfg.retry_backoff_ms);
             return;
@@ -673,8 +696,7 @@ fn resolve_positions(c: Consumer) {
         } else if c.opts.reset == Reset.Earliest {
             ts = OFFSET_EARLIEST;
         } else if c.opts.reset == Reset.None {
-            c.pending_err = "kafka: " + part_key(ps.topic, ps.partition) +
-                            " has no committed offset and reset is None";
+            report(c, "kafka: " + part_key(ps.topic, ps.partition) + " has no committed offset and reset is None");
             continue;
         }
         let lr = list_offset(c.cl, ps.topic, ps.partition, ts, deadline);
@@ -787,7 +809,7 @@ pub fn commit_offsets(c: Consumer, cs: [OffsetToCommit], deadline: until) -> res
                 return err("kafka: commit: the group is rebalancing; poll again and commit after");
             }
             generation = c.generation;
-            member = c.member_id;
+            member = member_id(c);
         }
         let body = new_buf();
         enc_offset_commit(body, c.opts.group, generation, member, instance_opt(c), cs);

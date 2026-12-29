@@ -39,7 +39,17 @@ pub fn subscribe(cl: Client, topics: [str], o: ConsumerOptions, deadline: until)
 
 // The group's member id and generation (-1 while rebalancing).
 pub fn member_id(c: Consumer) -> str {
-    return c.member_id;
+    mutex_lock(c.lock);
+    let id = c.member_id;
+    mutex_unlock(c.lock);
+    return id;
+}
+
+// The group's task sets it; commit and the caller read it meanwhile.
+fn set_member_id(c: Consumer, id: str) {
+    mutex_lock(c.lock);
+    c.member_id = id;
+    mutex_unlock(c.lock);
 }
 
 pub fn generation(c: Consumer) -> int {
@@ -55,7 +65,7 @@ fn group_loop(c: Consumer) {
                 continue;
             }
         } else let e = err_of(jr) {
-            c.fatal = e;
+            give_up(c, e);
             break;
         }
         stay(c);
@@ -77,7 +87,7 @@ fn join_and_sync(c: Consumer) -> result[bool, str] {
     let jr = join_once(c);
     guard let j = jr else let e = err_of(jr) { return err(e); }
     guard let resp = j else { return ok(false); }
-    c.member_id = resp.member_id;
+    set_member_id(c, resp.member_id);
     c.protocol = resp.protocol;
     c.leader_id = resp.leader;
     let assignments: [MemberAssignment] = [];
@@ -87,7 +97,7 @@ fn join_and_sync(c: Consumer) -> result[bool, str] {
         assignments = plan;
     }
     let body = new_buf();
-    enc_sync_group(body, c.opts.group, resp.generation, c.member_id, instance_opt(c), assignments);
+    enc_sync_group(body, c.opts.group, resp.generation, member_id(c), instance_opt(c), assignments);
     let rr = coordinator_call_timeout(c, API_SYNC_GROUP, body, after_ms(c.opts.rebalance_timeout_ms + 5000),
                                       c.opts.rebalance_timeout_ms + 5000);
     guard let r = rr else { return ok(false); }
@@ -129,7 +139,7 @@ fn join_once(c: Consumer) -> result[opt[JoinResp], str] {
         }
         let body = new_buf();
         enc_join_group(body, JoinReq { group: c.opts.group, session_timeout_ms: c.opts.session_timeout_ms,
-                                       rebalance_timeout_ms: c.opts.rebalance_timeout_ms, member_id: c.member_id,
+                                       rebalance_timeout_ms: c.opts.rebalance_timeout_ms, member_id: member_id(c),
                                        instance_id: instance_opt(c), protocol_type: "consumer",
                                        protocols: protocols });
         let rr = coordinator_call_timeout(c, API_JOIN_GROUP, body, after_ms(c.opts.rebalance_timeout_ms + 5000),
@@ -143,7 +153,7 @@ fn join_once(c: Consumer) -> result[opt[JoinResp], str] {
         }
         if code == ERR_MEMBER_ID_REQUIRED {
             // KIP-394: the broker names the id to join with
-            c.member_id = resp.member_id;
+            set_member_id(c, resp.member_id);
             continue;
         }
         let gr = group_error(c, code, "JoinGroup");
@@ -160,7 +170,7 @@ fn join_once(c: Consumer) -> result[opt[JoinResp], str] {
 fn group_error(c: Consumer, code: int, what: str) -> result[bool, str] {
     if code == ERR_UNKNOWN_MEMBER_ID || code == ERR_ILLEGAL_GENERATION {
         if c.opts.instance_id == "" {
-            c.member_id = "";
+            set_member_id(c, "");
         }
         return ok(false);
     }
@@ -219,7 +229,7 @@ fn stay(c: Consumer) {
             commit(c, after_ms(c.cl.cfg.request_timeout_ms));
             c.last_commit_ns = now_ns();
         }
-        if c.leader_id == c.member_id && counts_changed(c) {
+        if c.leader_id == member_id(c) && counts_changed(c) {
             // the leader rejoins: the others learn of it from their heartbeats
             c.rejoin = true;
             break;
@@ -229,7 +239,7 @@ fn stay(c: Consumer) {
         }
         next_hb = now_ns() + c.opts.heartbeat_interval_ms * MS;
         let body = new_buf();
-        enc_heartbeat(body, c.opts.group, c.generation, c.member_id, instance_opt(c));
+        enc_heartbeat(body, c.opts.group, c.generation, member_id(c), instance_opt(c));
         let rr = coordinator_call(c, API_HEARTBEAT, body, after_ms(c.opts.heartbeat_interval_ms));
         guard let r = rr else { continue; }
         let code = dec_error_only(r, "Heartbeat") ?? 0;
@@ -240,7 +250,7 @@ fn stay(c: Consumer) {
             break;
         }
         if code == ERR_FENCED_INSTANCE_ID {
-            c.fatal = kerr("heartbeat " + c.opts.group, code, "another consumer has instance id " + c.opts.instance_id);
+            give_up(c, kerr("heartbeat " + c.opts.group, code, "another consumer has instance id " + c.opts.instance_id));
             break;
         }
         let gr = group_error(c, code, "Heartbeat");
@@ -250,7 +260,7 @@ fn stay(c: Consumer) {
                 break;
             }
         } else let e = err_of(gr) {
-            c.fatal = e;
+            give_up(c, e);
             break;
         }
     }
@@ -282,6 +292,6 @@ fn counts_changed(c: Consumer) -> bool {
 
 fn leave(c: Consumer) {
     let body = new_buf();
-    enc_leave_group(body, c.opts.group, c.member_id, none);
+    enc_leave_group(body, c.opts.group, member_id(c), none);
     coordinator_call(c, API_LEAVE_GROUP, body, after_ms(5000));
 }
