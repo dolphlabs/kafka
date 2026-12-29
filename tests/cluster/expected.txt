@@ -24,6 +24,7 @@ scram-sha-512: connected, 1 broker
 scram-sha-512 unknown user: kafka: SASL SCRAM-SHA-512 authentication failed: Authentication failed during authentication due to invalid credentials with SASL mechanism SCRAM-SHA-512
 tls+scram create: ok true
 tls without the CA refused: true
+tls clients opened and closed at once: 960 of 960 worked
 dead seed then a live one: connected to 3 brokers
 only dead seeds: kafka: dial 127.0.0.1:1: Connection refused
 no port: kafka: broker address localhost has no port

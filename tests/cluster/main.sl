@@ -184,6 +184,45 @@ fn tls_cluster() {
     }
 }
 
+// Connects over TLS, makes a call and closes, n times over. Closing
+// while the connection's reader waits for bytes must neither free the
+// TLS session under it nor close a socket another task just opened.
+fn open_and_close(n: int, done: chan[int]) {
+    let good = 0;
+    for _ in 0..n {
+        let cfg = cfg_for(env("KAFKA_TLS"));
+        cfg.tls = true;
+        cfg.ca_path = env("KAFKA_CA");
+        cfg.sasl = kafka.scram_sha512("app", "app-secret");
+        let clr = kafka.connect(cfg, soon());
+        guard let cl = clr else let e = err_of(clr) {
+            println("tls open and close: " + e);
+            continue;
+        }
+        let tr = kafka.list_topics(cl, soon());
+        if let _t = tr {
+            good += 1;
+        } else let e = err_of(tr) {
+            println("tls open and close: " + e);
+        }
+        kafka.close(cl);
+    }
+    chan_send(done, good);
+}
+
+fn tls_open_and_close() {
+    let tasks = 16;
+    let done: chan[int] = make_chan(tasks);
+    for _ in 0..tasks {
+        spawn open_and_close(60, done);
+    }
+    let good = 0;
+    for _ in 0..tasks {
+        good += chan_recv(done) ?? 0;
+    }
+    println("tls clients opened and closed at once: " + to_str(good) + " of 960 worked");
+}
+
 fn seeds() {
     let good = strings.split(env("KAFKA_PLAIN"), ",")[0];
     let cfg = kafka.config(["127.0.0.1:1", good]);
@@ -210,4 +249,5 @@ fn err_of_or3(r: result[kafka.Client, str]) -> str {
 plain_cluster();
 sasl_cluster();
 tls_cluster();
+tls_open_and_close();
 seeds();

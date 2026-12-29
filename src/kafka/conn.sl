@@ -557,6 +557,14 @@ fn read_loop(c: Conn) {
         mutex_unlock(c.plock);
         finish_call(call, frame, "");
     }
+    // Every way out of the loop has shut the connection down, so no new
+    // write starts; wlock waits for one in progress, and plock for the
+    // shut_down that is waking this task.
+    mutex_lock(c.wlock);
+    mutex_lock(c.plock);
+    close_transport(c);
+    mutex_unlock(c.plock);
+    mutex_unlock(c.wlock);
 }
 
 fn finish_call(call: Call, resp: bytes, e: str) {
@@ -574,6 +582,10 @@ fn finish_call(call: Call, resp: bytes, e: str) {
 
 // ---- closing ------------------------------------------------------------------------
 
+// Marks the connection closed, fails the calls waiting on it and wakes
+// the reader, which frees the transport: freeing it here could free the
+// TLS session while the reader is inside a read on it. Only the read
+// side is shut, so the reader can still send TLS's goodbye.
 fn shut_down(c: Conn, why: str) {
     mutex_lock(c.plock);
     if c.closed {
@@ -590,17 +602,26 @@ fn shut_down(c: Conn, why: str) {
     }
     c.pending = [];
     c.head = 0;
+    if c.fd >= 0 {
+        // an error means the broker has hung up: the reader is awake
+        let _ = net.shutdown(c.fd, "read");
+    }
     mutex_unlock(c.plock);
-    close_transport(c);
     for call in calls {
         finish_call(call, b"", why);
     }
 }
 
+// Frees the socket and its TLS session. Only the task that owns them
+// calls it: open_conn before the reader starts, and the reader after.
+// net.tls_close closes the socket too, so the fd is not closed again: a
+// second close could hit a socket another task just opened with the
+// same number.
 fn close_transport(c: Conn) {
     if c.ssl != nullptr {
         net.tls_close(c.ssl);
         c.ssl = nullptr;
+        c.fd = -1;
     }
     if c.fd >= 0 {
         net.close(c.fd);
