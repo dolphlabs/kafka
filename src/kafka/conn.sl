@@ -193,7 +193,6 @@ pub gc struct Conn {
     port: int,
     fd: int,
     ssl: rawptr,
-    tls_ctx: rawptr,
     closed: bool,
     why: str,
     wlock: mutex,
@@ -247,7 +246,7 @@ pub gc struct Target {
 // Dials host:port, upgrades to TLS, checks the broker's API versions and
 // authenticates, all before deadline.
 fn open_conn(cfg: Config, clock: Clock, node: int, host: str, port: int, deadline: until) -> result[Conn, str] {
-    let c = Conn { cfg: cfg, clock: clock, node: node, host: host, port: port, fd: -1, ssl: nullptr, tls_ctx: nullptr,
+    let c = Conn { cfg: cfg, clock: clock, node: node, host: host, port: port, fd: -1, ssl: nullptr,
                    closed: false, why: "", wlock: make_mutex(), plock: make_mutex(), pending: [], head: 0, corr: 0,
                    apis: {}, vers: {}, rb: b"" };
     if until_hit(deadline) {
@@ -274,10 +273,14 @@ fn handshake(c: Conn, deadline: until) -> result[bool, str] {
         guard let ctx = cr else let e = err_of(cr) { return err("kafka: tls: " + e); }
         if c.cfg.cert_path != "" {
             let kr = net.tls_ctx_use_cert(ctx, c.cfg.cert_path, c.cfg.key_path);
-            guard let _k = kr else let e = err_of(kr) { return err("kafka: tls: client certificate: " + e); }
+            guard let _k = kr else let e = err_of(kr) {
+                net.tls_ctx_free(ctx);
+                return err("kafka: tls: client certificate: " + e);
+            }
         }
-        c.tls_ctx = ctx;
         let ur = net.tls_upgrade_until(c.fd, c.host, ctx, deadline);
+        // the session, if there is one, keeps its own reference
+        net.tls_ctx_free(ctx);
         guard let ssl = ur else let e = err_of(ur) { return err("kafka: tls " + c.host + ": " + e); }
         c.ssl = ssl;
     }

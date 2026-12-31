@@ -6,6 +6,7 @@
 
 import "kafka";
 import "proc";
+import "runtime";
 import "strings";
 
 fn soon() -> until {
@@ -223,6 +224,26 @@ fn tls_open_and_close() {
     println("tls clients opened and closed at once: " + to_str(good) + " of 960 worked");
 }
 
+// Memory must not grow with the connections made: each one makes a TLS
+// context, about 25 KB with this CA, and must free it. Run after
+// tls_open_and_close, which has already grown the heap to its usual size.
+fn tls_memory() {
+    let n = 400;
+    let done: chan[int] = make_chan(1);
+    open_and_close(50, done);
+    chan_recv(done);
+    let before = runtime.stats().rss_bytes;
+    open_and_close(n, done);
+    let good = chan_recv(done) ?? 0;
+    let grown = (runtime.stats().rss_bytes - before) / 1024;
+    // a leaked context each would be about 10000 KB
+    if grown < 4000 {
+        println("memory after " + to_str(good) + " more tls connections: steady");
+    } else {
+        println("memory after " + to_str(good) + " more tls connections: grew " + to_str(grown) + " KB");
+    }
+}
+
 fn seeds() {
     let good = strings.split(env("KAFKA_PLAIN"), ",")[0];
     let cfg = kafka.config(["127.0.0.1:1", good]);
@@ -250,4 +271,5 @@ plain_cluster();
 sasl_cluster();
 tls_cluster();
 tls_open_and_close();
+tls_memory();
 seeds();
